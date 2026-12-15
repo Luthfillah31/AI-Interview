@@ -22,12 +22,15 @@ class InterviewMessage extends Model
         'content',
         'stage',
         'latency_ms',
+        'client_turn_id',
+        'is_flagged_injection',
     ];
 
     protected function casts(): array
     {
         return [
             'latency_ms' => 'integer',
+            'is_flagged_injection' => 'boolean',
         ];
     }
 

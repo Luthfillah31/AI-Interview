@@ -26,6 +26,8 @@
              questionCount: @js($interview->question_count),
              maxQuestions: @js($interview->jobRole->max_questions),
              mockMode: @js($mockMode),
+             sttProvider: @js($sttProvider),
+             ttsProvider: @js($ttsProvider),
              initialMessages: @js($initialMessages),
          })">
 
@@ -38,6 +40,11 @@
             </div>
 
             <div class="flex items-center gap-3">
+                <span class="px-2 py-0.5 rounded text-xs border"
+                      :class="isOnline ? 'bg-slate-900 border-slate-700 text-slate-300' : 'bg-red-950 border-red-800 text-red-200'"
+                      x-text="isOnline ? 'Online' : 'Offline — Reconnecting'">
+                </span>
+
                 <div class="text-right">
                     <div class="text-xs text-slate-400">Stage</div>
                     <div class="text-sm font-medium text-slate-200" x-text="stageLabel()"></div>
@@ -57,16 +64,25 @@
         </header>
 
         <template x-if="errorMessage">
-            <div class="rounded-md bg-red-950/70 border border-red-800 px-4 py-3 text-sm text-red-200" x-text="errorMessage"></div>
+            <div class="rounded-md bg-red-950/70 border border-red-800 px-4 py-3 text-sm text-red-200 flex items-center justify-between gap-3">
+                <span x-text="errorMessage"></span>
+                <button type="button" x-show="pendingRetryTurn && isOnline" @click="retryPendingTurnIfNeeded()"
+                        class="px-3 py-1 rounded bg-red-800 text-white text-xs font-medium hover:bg-red-700">
+                    Retry Now
+                </button>
+            </div>
         </template>
 
         <!-- Pre-Call Check -->
         <template x-if="state === 'IDLE'">
             <div class="bg-slate-900 border border-slate-800 rounded-lg p-6 space-y-5">
                 <div>
-                    <h2 class="text-base font-semibold text-white">Pre-Call Microphone Check</h2>
+                    <h2 class="text-base font-semibold text-white">
+                        <span x-text="status === 'in_progress' ? 'Session Recovery — Resume Interview' : 'Pre-Call Microphone & Turn-Taking Check'"></span>
+                    </h2>
                     <p class="text-sm text-slate-400 mt-1">
-                        Verify your microphone before starting. Your audio streams directly to speech recognition; finalized turns are evaluated in real time.
+                        {{ $interview->jobRole->max_questions }} core technical questions (~{{ $interview->jobRole->max_questions * 2 }} minutes).
+                        Accents and speech-to-text spelling errors are never penalized; you are evaluated strictly on technical substance.
                     </p>
                 </div>
 
@@ -87,12 +103,29 @@
                     </div>
                 </div>
 
-                <div class="pt-2 border-t border-slate-800 flex items-center justify-between">
-                    <span class="text-xs text-slate-400" x-text="mockMode ? 'Mock Mode active (browser transcript fallback enabled).' : 'Live Deepgram + LLM + TTS mode.'"></span>
-                    <button type="button" @click="startInterview()"
-                            class="px-5 py-2.5 rounded-md bg-white text-slate-950 text-sm font-semibold hover:bg-slate-200">
-                        Start Interview
+                <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
+                    <div class="flex items-center gap-3 text-xs text-slate-300">
+                        <span>Turn Mode:</span>
+                        <button type="button" @click="vadMode = 'auto'"
+                                class="px-2.5 py-1 rounded border"
+                                :class="vadMode === 'auto' ? 'bg-slate-200 text-slate-950 border-slate-200 font-semibold' : 'border-slate-700 text-slate-400'">
+                            Auto-VAD
+                        </button>
+                        <button type="button" @click="vadMode = 'ptt'"
+                                class="px-2.5 py-1 rounded border"
+                                :class="vadMode === 'ptt' ? 'bg-slate-200 text-slate-950 border-slate-200 font-semibold' : 'border-slate-700 text-slate-400'">
+                            Push-to-Talk
+                        </button>
+                    </div>
+
+                    <button type="button" @click="startOrResumeInterview()"
+                            class="px-5 py-2.5 rounded-md bg-white text-slate-950 text-sm font-semibold hover:bg-slate-200"
+                            x-text="status === 'in_progress' ? 'Resume Interview' : 'Start Interview'">
                     </button>
+                </div>
+
+                <div class="text-xs text-slate-500"
+                     x-text="mockMode ? 'Mock Mode active (browser transcript fallback enabled).' : `Live OpenRouter LLM · STT: ${sttProvider} · TTS: ${ttsProvider}`">
                 </div>
             </div>
         </template>
@@ -101,9 +134,12 @@
         <div class="flex-1 bg-slate-900 border border-slate-800 rounded-lg p-4 flex flex-col min-h-80 max-h-[55vh]">
             <div class="flex items-center justify-between border-b border-slate-800 pb-2.5 mb-3">
                 <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Live Transcript</span>
-                <div class="flex items-center gap-2" x-show="state === 'LISTENING'">
-                    <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                    <span class="text-xs text-emerald-300">Listening</span>
+                <div class="flex items-center gap-3" x-show="state === 'LISTENING'">
+                    <span x-show="silenceSecondsLeft > 0" class="text-xs text-amber-300" x-text="`Sending in ${silenceSecondsLeft}s...`"></span>
+                    <div class="flex items-center gap-1.5">
+                        <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                        <span class="text-xs text-emerald-300" x-text="vadMode === 'auto' ? 'Listening (Auto)' : 'Listening (Manual Send)'"></span>
+                    </div>
                 </div>
             </div>
 
@@ -136,7 +172,7 @@
         <template x-if="state !== 'IDLE' && state !== 'EVALUATING' && state !== 'COMPLETED'">
             <div class="bg-slate-900 border border-slate-800 rounded-lg p-4 space-y-3">
                 <div class="flex flex-wrap items-center justify-between gap-3">
-                    <div class="flex items-center gap-3">
+                    <div class="flex flex-wrap items-center gap-2">
                         <button type="button"
                                 x-show="state === 'SPEAKING'"
                                 @click="interruptAi()"
@@ -150,6 +186,25 @@
                                 class="px-3.5 py-2 rounded-md bg-emerald-500 text-slate-950 text-xs font-semibold hover:bg-emerald-400">
                             Send Turn Now
                         </button>
+
+                        <button type="button"
+                                x-show="state === 'LISTENING' && vadMode === 'auto' && silenceSecondsLeft > 0"
+                                @click="extendThinkingTime()"
+                                class="px-3 py-2 rounded-md border border-slate-700 bg-slate-800 text-xs font-medium text-slate-200 hover:bg-slate-700">
+                            Keep Thinking (+4s)
+                        </button>
+
+                        <button type="button"
+                                @click="vadMode = vadMode === 'auto' ? 'ptt' : 'auto'; clearSilenceTimers()"
+                                class="px-3 py-2 rounded-md border border-slate-700 bg-slate-800 text-xs font-medium text-slate-300 hover:bg-slate-700"
+                                x-text="vadMode === 'auto' ? 'Switch to Push-to-Talk' : 'Switch to Auto-VAD'">
+                        </button>
+
+                        <button type="button"
+                                @click="reconnectMicrophone()"
+                                class="px-3 py-2 rounded-md border border-slate-700 bg-slate-800 text-xs font-medium text-slate-300 hover:bg-slate-700">
+                            Reconnect Mic
+                        </button>
                     </div>
 
                     <button type="button"
@@ -159,7 +214,7 @@
                     </button>
                 </div>
 
-                <!-- Text / Mock Mode Input -->
+                <!-- Text / Fallback Input -->
                 <form @submit.prevent="submitManualTranscript()" class="flex items-center gap-2">
                     <input type="text"
                            x-model="manualTranscript"

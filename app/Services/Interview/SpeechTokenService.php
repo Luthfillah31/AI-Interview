@@ -11,9 +11,9 @@ use RuntimeException;
 class SpeechTokenService
 {
     /**
-     * Issue a short-lived Deepgram temporary token for browser-direct STT streaming.
+     * Issue a short-lived speech token or signal browser-native Web Speech STT.
      *
-     * @return array{token: string, expires_in: int, mock: bool}
+     * @return array{token: string, expires_in: int, mock: bool, provider: string}
      */
     public function createTemporaryToken(): array
     {
@@ -22,6 +22,18 @@ class SpeechTokenService
                 'token' => 'mock-deepgram-token',
                 'expires_in' => 600,
                 'mock' => true,
+                'provider' => 'mock',
+            ];
+        }
+
+        $provider = (string) config('interview.stt.provider', 'browser');
+
+        if ($provider === 'browser') {
+            return [
+                'token' => 'browser-speech',
+                'expires_in' => 600,
+                'mock' => false,
+                'provider' => 'browser',
             ];
         }
 
@@ -29,7 +41,7 @@ class SpeechTokenService
         $projectId = (string) config('interview.deepgram.project_id');
 
         if ($apiKey === '' || $projectId === '') {
-            throw new RuntimeException('DEEPGRAM_API_KEY and DEEPGRAM_PROJECT_ID must be configured when mock mode is disabled.');
+            throw new RuntimeException('DEEPGRAM_API_KEY and DEEPGRAM_PROJECT_ID must be configured when STT_PROVIDER=deepgram.');
         }
 
         $response = Http::withHeaders([
@@ -66,6 +78,7 @@ class SpeechTokenService
             'token' => $token,
             'expires_in' => 600,
             'mock' => false,
+            'provider' => 'deepgram',
         ];
     }
 }

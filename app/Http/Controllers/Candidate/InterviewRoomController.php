@@ -17,6 +17,8 @@ class InterviewRoomController extends Controller
         return view('candidate.room', [
             'interview' => $interview,
             'mockMode' => (bool) config('interview.mock_mode'),
+            'sttProvider' => (string) config('interview.stt.provider', 'browser'),
+            'ttsProvider' => (string) config('interview.tts.provider', 'browser'),
         ]);
     }
 }

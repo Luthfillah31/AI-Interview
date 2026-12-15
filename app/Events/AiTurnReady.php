@@ -26,6 +26,7 @@ class AiTurnReady implements ShouldBroadcastNow
         public readonly ?string $audioUrl,
         public readonly bool $shouldEndInterview,
         public readonly int $latencyMs,
+        public readonly ?string $clientTurnId = null,
     ) {}
 
     public function broadcastOn(): array

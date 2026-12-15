@@ -79,8 +79,10 @@ class InterviewApiController extends Controller
 
         try {
             $payload = $orchestrator->handleCandidateTurn(
-                $interview,
-                (string) $request->validated('transcript'),
+                interview: $interview,
+                transcript: (string) $request->validated('transcript'),
+                clientTurnId: $request->validated('client_turn_id'),
+                interruptedPrevious: (bool) $request->boolean('interrupted_previous', false),
             );
 
             return response()->json($payload);
@@ -131,6 +133,9 @@ class InterviewApiController extends Controller
             'current_stage' => $interview->current_stage,
             'question_count' => $interview->question_count,
             'max_questions' => $interview->jobRole->max_questions,
+            'current_competency_index' => $interview->current_competency_index,
+            'followup_count' => $interview->followup_count,
+            'memory_summary' => $interview->memory_summary,
             'messages' => $interview->messages->map(fn ($m) => [
                 'id' => $m->id,
                 'sender' => $m->sender,

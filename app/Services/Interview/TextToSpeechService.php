@@ -12,9 +12,9 @@ use RuntimeException;
 class TextToSpeechService
 {
     /**
-     * Synthesize spoken audio for an AI turn and return its public storage URL.
+     * Synthesize spoken audio for an AI turn, or return null when using browser TTS.
      */
-    public function synthesize(string $text, string $interviewUuid, int $messageId): string
+    public function synthesize(string $text, string $interviewUuid, int $messageId): ?string
     {
         if (config('interview.mock_mode')) {
             $path = "tts/{$interviewUuid}/{$messageId}.wav";
@@ -23,7 +23,11 @@ class TextToSpeechService
             return Storage::disk('public')->url($path);
         }
 
-        $provider = (string) config('interview.tts.provider', 'cartesia');
+        $provider = (string) config('interview.tts.provider', 'browser');
+
+        if ($provider === 'browser') {
+            return null;
+        }
 
         $audioBytes = match ($provider) {
             'deepgram' => $this->synthesizeViaDeepgram($text),

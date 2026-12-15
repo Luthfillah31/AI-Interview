@@ -33,6 +33,9 @@ class Interview extends Model
         'status',
         'current_stage',
         'question_count',
+        'current_competency_index',
+        'followup_count',
+        'memory_summary',
         'started_at',
         'completed_at',
     ];
@@ -41,6 +44,8 @@ class Interview extends Model
     {
         return [
             'question_count' => 'integer',
+            'current_competency_index' => 'integer',
+            'followup_count' => 'integer',
             'started_at' => 'datetime',
             'completed_at' => 'datetime',
         ];

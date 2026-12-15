@@ -45,12 +45,28 @@
                     <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Competency Breakdown</h3>
                     @foreach ($interview->evaluation->competency_scores_json ?? [] as $comp)
                         <div class="border border-slate-200 rounded-md p-4 bg-slate-50/50 space-y-2">
-                            <div class="flex items-center justify-between">
+                            <div class="flex items-center justify-between gap-2">
                                 <span class="text-sm font-medium text-slate-900">{{ $comp['competency'] ?? 'Competency' }}</span>
-                                <span class="text-xs font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-800">
-                                    {{ $comp['score'] ?? 0 }} / {{ $comp['max_score'] ?? 4 }} ({{ $comp['weight'] ?? 0 }}%)
-                                </span>
+                                <div class="flex items-center gap-2">
+                                    @if (!empty($comp['quote_verified']))
+                                        <span class="text-[11px] font-medium px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700">
+                                            Verified Quote
+                                        </span>
+                                    @else
+                                        <span class="text-[11px] font-medium px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600">
+                                            No Evidence
+                                        </span>
+                                    @endif
+                                    <span class="text-xs font-semibold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-800">
+                                        {{ $comp['score'] ?? 0 }} / {{ $comp['max_score'] ?? 4 }} ({{ $comp['weight'] ?? 0 }}%)
+                                    </span>
+                                </div>
                             </div>
+                            @if (!empty($comp['anchor_matched']))
+                                <div class="text-xs text-slate-500">
+                                    Rubric anchor ({{ $comp['score'] ?? 1 }}): {{ $comp['anchor_matched'] }}
+                                </div>
+                            @endif
                             <blockquote class="text-xs italic text-slate-700 border-l-2 border-slate-300 pl-3">
                                 "{{ $comp['verbatim_quote'] ?? 'No evidence provided' }}"
                             </blockquote>
@@ -93,10 +109,13 @@
             <h2 class="text-base font-semibold text-slate-900 mb-4">Full Transcript</h2>
             <div class="space-y-3">
                 @forelse ($interview->messages as $msg)
-                    <div class="border border-slate-200 rounded-md p-3 {{ $msg->sender === 'ai' ? 'bg-slate-50' : 'bg-white' }}">
+                    <div class="border rounded-md p-3 {{ $msg->is_flagged_injection ? 'border-red-300 bg-red-50/50' : ($msg->sender === 'ai' ? 'border-slate-200 bg-slate-50' : 'border-slate-200 bg-white') }}">
                         <div class="flex items-center justify-between text-xs text-slate-500 mb-1">
                             <span class="font-semibold uppercase {{ $msg->sender === 'ai' ? 'text-slate-700' : 'text-blue-700' }}">
                                 {{ $msg->sender === 'ai' ? 'AI Interviewer' : $interview->candidate_name }}
+                                @if ($msg->is_flagged_injection)
+                                    <span class="ml-2 px-1.5 py-0.5 rounded bg-red-100 text-red-700 border border-red-200">Flagged Injection</span>
+                                @endif
                             </span>
                             <span>
                                 {{ $msg->stage }}

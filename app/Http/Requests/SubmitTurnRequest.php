@@ -20,6 +20,8 @@ class SubmitTurnRequest extends FormRequest
     {
         return [
             'transcript' => ['required', 'string', 'min:1', 'max:5000'],
+            'client_turn_id' => ['nullable', 'string', 'max:64'],
+            'interrupted_previous' => ['nullable', 'boolean'],
         ];
     }
 }

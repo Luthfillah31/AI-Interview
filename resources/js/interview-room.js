@@ -6,6 +6,8 @@ export default function interviewRoom(config) {
         questionCount: Number(config.questionCount || 0),
         maxQuestions: Number(config.maxQuestions || 5),
         mockMode: Boolean(config.mockMode),
+        sttProvider: config.sttProvider || 'browser',
+        ttsProvider: config.ttsProvider || 'browser',
         state: 'IDLE', // IDLE | LISTENING | THINKING | SPEAKING | EVALUATING | COMPLETED
 
         messages: Array.isArray(config.initialMessages) ? config.initialMessages : [],
@@ -25,14 +27,27 @@ export default function interviewRoom(config) {
         meterRaf: null,
         mediaRecorder: null,
         deepgramSocket: null,
+        speechRecognition: null,
         audioEl: null,
 
-        // Transcript & Turn state
+        // Adaptive VAD & Turn-taking
+        vadMode: 'auto', // auto | ptt
         interimTranscript: '',
         finalBuffer: '',
         manualTranscript: '',
         silenceTimer: null,
+        silenceCountdownInterval: null,
+        silenceSecondsLeft: 0,
         bargeInFrames: 0,
+
+        // Barge-in epoch & Stale turn guard
+        activeTurnEpoch: 0,
+        activeAbortController: null,
+        interruptedPrevious: false,
+
+        // Connection & Recovery
+        isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+        pendingRetryTurn: null,
         errorMessage: '',
         isSubmittingTurn: false,
 
@@ -45,8 +60,59 @@ export default function interviewRoom(config) {
                 this.state = 'COMPLETED';
             }
 
+            window.addEventListener('online', () => {
+                this.isOnline = true;
+                this.retryPendingTurnIfNeeded();
+            });
+
+            window.addEventListener('offline', () => {
+                this.isOnline = false;
+            });
+
+            const savedPending = this.loadPendingTurn();
+            if (savedPending) {
+                this.pendingRetryTurn = savedPending;
+            }
+
             this.subscribeToReverb();
             this.scrollTranscript();
+        },
+
+        storageKey() {
+            return `voice_interview_pending_${this.uuid}`;
+        },
+
+        savePendingTurn(turn) {
+            try {
+                localStorage.setItem(this.storageKey(), JSON.stringify(turn));
+            } catch {
+                // Ignore storage quota errors
+            }
+        },
+
+        loadPendingTurn() {
+            try {
+                const raw = localStorage.getItem(this.storageKey());
+                return raw ? JSON.parse(raw) : null;
+            } catch {
+                return null;
+            }
+        },
+
+        clearPendingTurn() {
+            this.pendingRetryTurn = null;
+            try {
+                localStorage.removeItem(this.storageKey());
+            } catch {
+                // Ignore storage errors
+            }
+        },
+
+        generateClientTurnId() {
+            if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+                return crypto.randomUUID();
+            }
+            return `turn-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         },
 
         subscribeToReverb() {
@@ -65,6 +131,7 @@ export default function interviewRoom(config) {
                         audio_url: event.audioUrl,
                         should_end_interview: event.shouldEndInterview,
                         latency_ms: event.latencyMs,
+                        client_turn_id: event.clientTurnId ?? null,
                     });
                 })
                 .listen('.interview.completed', (event) => {
@@ -84,6 +151,18 @@ export default function interviewRoom(config) {
             } catch (err) {
                 this.micPermission = 'denied';
                 this.errorMessage = err?.message || 'Microphone access denied. Check browser permissions.';
+            }
+        },
+
+        async reconnectMicrophone() {
+            this.errorMessage = '';
+            if (this.mediaStream) {
+                this.mediaStream.getTracks().forEach((t) => t.stop());
+                this.mediaStream = null;
+            }
+            await this.testMicrophone();
+            if (!this.mockMode && this.sttProvider === 'browser') {
+                this.startBrowserSpeechRecognition();
             }
         },
 
@@ -155,18 +234,37 @@ export default function interviewRoom(config) {
             this.meterRaf = requestAnimationFrame(tick);
         },
 
-        async startInterview() {
+        async startOrResumeInterview() {
             this.errorMessage = '';
             this.micTesting = false;
             this.state = 'THINKING';
 
             try {
-                if (!this.mockMode) {
+                if (!this.mockMode && this.sttProvider === 'deepgram') {
                     await this.ensureMicStream();
                     this.micPermission = 'granted';
                     this.startLevelMonitor();
                 } else if (this.mediaStream) {
                     this.startLevelMonitor();
+                }
+
+                // Hydrate latest server state on resume
+                if (this.status === 'in_progress') {
+                    const statusRes = await fetch(`/api/interview/${this.uuid}/status`, {
+                        headers: { 'Accept': 'application/json' },
+                    });
+                    if (statusRes.ok) {
+                        const statusData = await statusRes.json();
+                        this.stage = statusData.current_stage || this.stage;
+                        this.questionCount = Number(statusData.question_count ?? this.questionCount);
+                        this.maxQuestions = Number(statusData.max_questions ?? this.maxQuestions);
+                        if (Array.isArray(statusData.messages)) {
+                            this.messages = statusData.messages;
+                            this.seenAiMessageIds = new Set(
+                                this.messages.filter((m) => m.sender === 'ai' && m.id).map((m) => m.id)
+                            );
+                        }
+                    }
                 }
 
                 const tokenRes = await fetch(`/api/interview/${this.uuid}/speech-token`, {
@@ -181,9 +279,18 @@ export default function interviewRoom(config) {
 
                 const tokenData = await tokenRes.json();
                 this.mockMode = Boolean(tokenData.mock);
+                this.sttProvider = tokenData.provider || this.sttProvider;
 
-                if (!this.mockMode && tokenData.token) {
+                if (!this.mockMode && this.sttProvider === 'deepgram' && tokenData.token) {
                     this.connectDeepgram(tokenData.token);
+                } else if (!this.mockMode && this.sttProvider === 'browser') {
+                    this.startBrowserSpeechRecognition();
+                }
+
+                if (this.status === 'in_progress') {
+                    this.state = 'LISTENING';
+                    await this.retryPendingTurnIfNeeded();
+                    return;
                 }
 
                 const startRes = await fetch(`/api/interview/${this.uuid}/start`, {
@@ -202,6 +309,67 @@ export default function interviewRoom(config) {
             } catch (err) {
                 this.state = 'IDLE';
                 this.errorMessage = err?.message || 'Unable to start interview.';
+            }
+        },
+
+        startBrowserSpeechRecognition() {
+            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+            if (!SpeechRecognition) {
+                this.errorMessage = 'Browser SpeechRecognition is unavailable here. Use the text input below to respond.';
+                return;
+            }
+
+            if (this.speechRecognition) {
+                return;
+            }
+
+            const recognition = new SpeechRecognition();
+            recognition.continuous = true;
+            recognition.interimResults = true;
+            recognition.lang = 'en-US';
+
+            recognition.onresult = (event) => {
+                if (this.state !== 'LISTENING') {
+                    return;
+                }
+
+                let interim = '';
+                for (let i = event.resultIndex; i < event.results.length; i++) {
+                    const res = event.results[i];
+                    const transcript = res[0]?.transcript || '';
+                    if (res.isFinal) {
+                        this.finalBuffer = `${this.finalBuffer} ${transcript}`.trim();
+                    } else {
+                        interim = `${interim} ${transcript}`.trim();
+                    }
+                }
+                this.interimTranscript = interim;
+                if (this.vadMode === 'auto') {
+                    this.resetSilenceTimer();
+                }
+            };
+
+            recognition.onerror = (event) => {
+                if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+                    this.errorMessage = 'Microphone permission denied. You can still type responses below.';
+                }
+            };
+
+            recognition.onend = () => {
+                if (this.status === 'in_progress' && this.speechRecognition) {
+                    try {
+                        recognition.start();
+                    } catch {
+                        // Ignore duplicate start calls while already active
+                    }
+                }
+            };
+
+            this.speechRecognition = recognition;
+            try {
+                recognition.start();
+            } catch {
+                // Ignore if already started
             }
         },
 
@@ -238,14 +406,18 @@ export default function interviewRoom(config) {
                     this.finalBuffer = `${this.finalBuffer} ${transcript}`.trim();
                     this.interimTranscript = '';
 
-                    if (data.speech_final) {
-                        this.flushTranscriptTurn();
-                    } else {
-                        this.resetSilenceTimer();
+                    if (this.vadMode === 'auto') {
+                        if (data.speech_final && this.computeSilenceWindowMs(this.finalBuffer) <= 1700) {
+                            this.flushTranscriptTurn();
+                        } else {
+                            this.resetSilenceTimer();
+                        }
                     }
                 } else {
                     this.interimTranscript = transcript;
-                    this.resetSilenceTimer();
+                    if (this.vadMode === 'auto') {
+                        this.resetSilenceTimer();
+                    }
                 }
             };
 
@@ -285,22 +457,76 @@ export default function interviewRoom(config) {
             this.mediaRecorder.start(250);
         },
 
-        resetSilenceTimer() {
-            if (this.silenceTimer) {
-                clearTimeout(this.silenceTimer);
+        computeSilenceWindowMs(text) {
+            const cleaned = (text || '').trim().toLowerCase();
+            if (!cleaned) {
+                return 2000;
             }
-            this.silenceTimer = setTimeout(() => {
-                if (this.state === 'LISTENING' && this.finalBuffer.trim() !== '') {
-                    this.flushTranscriptTurn();
-                }
-            }, 1500);
+
+            const words = cleaned.split(/\s+/);
+            const lastWord = words[words.length - 1].replace(/[^a-z]/g, '');
+            const continuationWords = ['and', 'so', 'because', 'but', 'or', 'um', 'uh', 'like', 'that', 'which', 'where', 'with', 'to'];
+
+            if (words.length < 4 || continuationWords.includes(lastWord)) {
+                return 3200;
+            }
+
+            return 1600;
         },
 
-        async flushTranscriptTurn() {
+        clearSilenceTimers() {
             if (this.silenceTimer) {
                 clearTimeout(this.silenceTimer);
                 this.silenceTimer = null;
             }
+            if (this.silenceCountdownInterval) {
+                clearInterval(this.silenceCountdownInterval);
+                this.silenceCountdownInterval = null;
+            }
+            this.silenceSecondsLeft = 0;
+        },
+
+        resetSilenceTimer(overrideMs = null) {
+            this.clearSilenceTimers();
+
+            if (this.vadMode !== 'auto') {
+                return;
+            }
+
+            const combined = `${this.finalBuffer} ${this.interimTranscript}`.trim();
+            if (!combined) {
+                return;
+            }
+
+            const waitMs = overrideMs ?? this.computeSilenceWindowMs(combined);
+            const deadline = Date.now() + waitMs;
+            this.silenceSecondsLeft = Number((waitMs / 1000).toFixed(1));
+
+            this.silenceCountdownInterval = setInterval(() => {
+                const rem = Math.max(0, (deadline - Date.now()) / 1000);
+                this.silenceSecondsLeft = Number(rem.toFixed(1));
+                if (rem <= 0) {
+                    clearInterval(this.silenceCountdownInterval);
+                    this.silenceCountdownInterval = null;
+                }
+            }, 150);
+
+            this.silenceTimer = setTimeout(() => {
+                this.clearSilenceTimers();
+                if (this.state === 'LISTENING' && (this.finalBuffer.trim() !== '' || this.interimTranscript.trim() !== '')) {
+                    this.flushTranscriptTurn();
+                }
+            }, waitMs);
+        },
+
+        extendThinkingTime() {
+            if (this.state === 'LISTENING') {
+                this.resetSilenceTimer(4000);
+            }
+        },
+
+        async flushTranscriptTurn() {
+            this.clearSilenceTimers();
 
             const text = `${this.finalBuffer} ${this.interimTranscript}`.trim();
             this.finalBuffer = '';
@@ -322,43 +548,103 @@ export default function interviewRoom(config) {
             await this.submitTranscript(text);
         },
 
-        async submitTranscript(text) {
+        async submitTranscript(text, existingTurnId = null) {
             this.errorMessage = '';
             this.isSubmittingTurn = true;
             this.state = 'THINKING';
 
-            this.messages.push({
-                id: `local-${Date.now()}`,
-                sender: 'candidate',
-                content: text,
-                stage: this.stage,
-                latency_ms: null,
-            });
-            this.scrollTranscript();
+            const clientTurnId = existingTurnId || this.generateClientTurnId();
+            const interrupted = this.interruptedPrevious;
+            this.interruptedPrevious = false;
+
+            const epoch = ++this.activeTurnEpoch;
+            if (this.activeAbortController) {
+                this.activeAbortController.abort();
+            }
+            this.activeAbortController = new AbortController();
+
+            if (!existingTurnId) {
+                this.messages.push({
+                    id: `local-${clientTurnId}`,
+                    sender: 'candidate',
+                    content: text,
+                    stage: this.stage,
+                    latency_ms: null,
+                });
+                this.scrollTranscript();
+            }
+
+            const turnRecord = {
+                transcript: text,
+                client_turn_id: clientTurnId,
+                interrupted_previous: interrupted,
+            };
+            this.pendingRetryTurn = turnRecord;
+            this.savePendingTurn(turnRecord);
 
             try {
-                const res = await fetch(`/api/interview/${this.uuid}/turn`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Accept': 'application/json',
-                    },
-                    body: JSON.stringify({ transcript: text }),
-                });
+                const payload = await this.postTurnWithRetry(turnRecord, this.activeAbortController.signal);
+                this.clearPendingTurn();
 
-                if (!res.ok) {
-                    const errData = await res.json().catch(() => ({}));
-                    throw new Error(errData.message || 'Failed to submit turn.');
+                if (epoch === this.activeTurnEpoch) {
+                    this.handleAiTurnPayload(payload);
                 }
-
-                const payload = await res.json();
-                this.handleAiTurnPayload(payload);
             } catch (err) {
+                if (err?.name === 'AbortError') {
+                    this.clearPendingTurn();
+                    return;
+                }
                 this.state = 'LISTENING';
-                this.errorMessage = err?.message || 'Error processing response.';
+                this.errorMessage = err?.message || 'Network drop while sending response. It is saved locally and will retry automatically.';
             } finally {
                 this.isSubmittingTurn = false;
             }
+        },
+
+        async postTurnWithRetry(turnRecord, signal, maxAttempts = 3) {
+            let lastError;
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                try {
+                    const res = await fetch(`/api/interview/${this.uuid}/turn`, {
+                        method: 'POST',
+                        signal,
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Accept': 'application/json',
+                        },
+                        body: JSON.stringify(turnRecord),
+                    });
+
+                    if (!res.ok) {
+                        const errData = await res.json().catch(() => ({}));
+                        if (res.status >= 400 && res.status < 500) {
+                            throw new Error(errData.message || 'Turn rejected by server.');
+                        }
+                        throw new Error(errData.message || `Server error (${res.status})`);
+                    }
+
+                    return await res.json();
+                } catch (err) {
+                    if (err?.name === 'AbortError') {
+                        throw err;
+                    }
+                    lastError = err;
+                    if (attempt < maxAttempts) {
+                        await new Promise((r) => setTimeout(r, attempt * 800));
+                    }
+                }
+            }
+
+            throw lastError;
+        },
+
+        async retryPendingTurnIfNeeded() {
+            if (!this.pendingRetryTurn || this.isSubmittingTurn || !this.isOnline || this.status !== 'in_progress') {
+                return;
+            }
+
+            const pending = this.pendingRetryTurn;
+            await this.submitTranscript(pending.transcript, pending.client_turn_id);
         },
 
         handleAiTurnPayload(payload) {
@@ -390,12 +676,58 @@ export default function interviewRoom(config) {
 
             if (payload.audio_url && this.audioEl) {
                 this.playAiAudio(payload.audio_url, Boolean(payload.should_end_interview));
+            } else if (!payload.audio_url && 'speechSynthesis' in window) {
+                this.speakWithBrowserTts(payload.spoken_reply, Boolean(payload.should_end_interview));
             } else if (payload.should_end_interview) {
                 this.state = 'EVALUATING';
                 this.teardownAudioCapture();
             } else {
                 this.state = 'LISTENING';
             }
+        },
+
+        speakWithBrowserTts(text, endsAfterPlayback) {
+            window.speechSynthesis.cancel();
+            this.state = 'SPEAKING';
+
+            const sentences = (text.match(/[^.!?]+[.!?]*/g) || [text])
+                .map((s) => s.trim())
+                .filter((s) => s.length > 0);
+
+            if (sentences.length === 0) {
+                this.state = endsAfterPlayback ? 'EVALUATING' : 'LISTENING';
+                return;
+            }
+
+            const epochAtStart = this.activeTurnEpoch;
+
+            sentences.forEach((sentence, idx) => {
+                const utterance = new SpeechSynthesisUtterance(sentence);
+                utterance.lang = 'en-US';
+                utterance.rate = 1.03;
+
+                if (idx === sentences.length - 1) {
+                    utterance.onend = () => {
+                        if (epochAtStart !== this.activeTurnEpoch) {
+                            return;
+                        }
+                        if (endsAfterPlayback || this.status === 'evaluating') {
+                            this.state = 'EVALUATING';
+                            this.teardownAudioCapture();
+                        } else {
+                            this.state = 'LISTENING';
+                        }
+                    };
+                }
+
+                utterance.onerror = () => {
+                    if (epochAtStart === this.activeTurnEpoch) {
+                        this.state = endsAfterPlayback ? 'EVALUATING' : 'LISTENING';
+                    }
+                };
+
+                window.speechSynthesis.speak(utterance);
+            });
         },
 
         playAiAudio(url, endsAfterPlayback) {
@@ -416,15 +748,24 @@ export default function interviewRoom(config) {
             };
 
             this.audioEl.play().catch(() => {
-                // Browser autoplay policy fallback: move to LISTENING so candidate can continue
                 this.state = endsAfterPlayback ? 'EVALUATING' : 'LISTENING';
             });
         },
 
         interruptAi() {
+            this.activeTurnEpoch += 1;
+            this.interruptedPrevious = true;
+
+            if (this.activeAbortController) {
+                this.activeAbortController.abort();
+                this.activeAbortController = null;
+            }
             if (this.audioEl) {
                 this.audioEl.pause();
                 this.audioEl.currentTime = 0;
+            }
+            if ('speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
             }
             if (this.status === 'in_progress') {
                 this.state = 'LISTENING';
@@ -434,10 +775,7 @@ export default function interviewRoom(config) {
         async endInterview() {
             this.errorMessage = '';
             try {
-                if (this.audioEl) {
-                    this.audioEl.pause();
-                    this.audioEl.currentTime = 0;
-                }
+                this.interruptAi();
                 const res = await fetch(`/api/interview/${this.uuid}/end`, {
                     method: 'POST',
                     headers: { 'Accept': 'application/json' },
@@ -450,6 +788,7 @@ export default function interviewRoom(config) {
 
                 this.status = 'evaluating';
                 this.state = 'EVALUATING';
+                this.clearPendingTurn();
                 this.teardownAudioCapture();
             } catch (err) {
                 this.errorMessage = err?.message || 'Unable to end interview.';
@@ -457,10 +796,19 @@ export default function interviewRoom(config) {
         },
 
         teardownAudioCapture() {
-            if (this.silenceTimer) {
-                clearTimeout(this.silenceTimer);
-                this.silenceTimer = null;
+            if ('speechSynthesis' in window) {
+                window.speechSynthesis.cancel();
             }
+            if (this.speechRecognition) {
+                const rec = this.speechRecognition;
+                this.speechRecognition = null;
+                try {
+                    rec.stop();
+                } catch {
+                    // Ignore stop errors
+                }
+            }
+            this.clearSilenceTimers();
             if (this.meterRaf) {
                 cancelAnimationFrame(this.meterRaf);
                 this.meterRaf = null;
