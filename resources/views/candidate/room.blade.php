@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
+    <title>Voice Interview — {{ $interview->jobRole->title }}</title>
+    @vite(['resources/css/app.css', 'resources/js/app.js'])
+</head>
+<body class="bg-slate-950 text-slate-100 antialiased min-h-screen flex flex-col">
+    @php
+        $initialMessages = $interview->messages->map(fn ($m) => [
+            'id' => $m->id,
+            'sender' => $m->sender,
+            'content' => $m->content,
+            'stage' => $m->stage,
+            'latency_ms' => $m->latency_ms,
+        ])->values();
+    @endphp
+
+    <div class="flex-1 max-w-4xl w-full mx-auto px-4 py-6 flex flex-col gap-5"
+         x-data="interviewRoom({
+             uuid: @js($interview->uuid),
+             status: @js($interview->status),
+             stage: @js($interview->current_stage),
+             questionCount: @js($interview->question_count),
+             maxQuestions: @js($interview->jobRole->max_questions),
+             mockMode: @js($mockMode),
+             initialMessages: @js($initialMessages),
+         })">
+
+        <!-- Header -->
+        <header class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
+            <div>
+                <div class="text-xs uppercase tracking-wider text-slate-400">Technical Voice Screen</div>
+                <h1 class="text-lg font-semibold text-white">{{ $interview->jobRole->title }}</h1>
+                <div class="text-xs text-slate-400 mt-0.5">Candidate: {{ $interview->candidate_name }}</div>
+            </div>
+
+            <div class="flex items-center gap-3">
+                <div class="text-right">
+                    <div class="text-xs text-slate-400">Stage</div>
+                    <div class="text-sm font-medium text-slate-200" x-text="stageLabel()"></div>
+                </div>
+
+                <span class="px-2.5 py-1 rounded text-xs font-semibold border"
+                      :class="{
+                          'bg-slate-800 border-slate-700 text-slate-300': state === 'IDLE',
+                          'bg-emerald-950 border-emerald-700 text-emerald-300': state === 'LISTENING',
+                          'bg-amber-950 border-amber-700 text-amber-300': state === 'THINKING',
+                          'bg-blue-950 border-blue-700 text-blue-300': state === 'SPEAKING',
+                          'bg-purple-950 border-purple-700 text-purple-300': state === 'EVALUATING' || state === 'COMPLETED',
+                      }"
+                      x-text="state">
+                </span>
+            </div>
+        </header>
+
+        <template x-if="errorMessage">
+            <div class="rounded-md bg-red-950/70 border border-red-800 px-4 py-3 text-sm text-red-200" x-text="errorMessage"></div>
+        </template>
+
+        <!-- Pre-Call Check -->
+        <template x-if="state === 'IDLE'">
+            <div class="bg-slate-900 border border-slate-800 rounded-lg p-6 space-y-5">
+                <div>
+                    <h2 class="text-base font-semibold text-white">Pre-Call Microphone Check</h2>
+                    <p class="text-sm text-slate-400 mt-1">
+                        Verify your microphone before starting. Your audio streams directly to speech recognition; finalized turns are evaluated in real time.
+                    </p>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-4">
+                    <button type="button" @click="testMicrophone()"
+                            class="px-4 py-2 rounded-md border border-slate-700 bg-slate-800 text-sm font-medium text-slate-200 hover:bg-slate-700">
+                        Test Microphone
+                    </button>
+
+                    <div class="flex-1 min-w-48">
+                        <div class="flex justify-between text-xs text-slate-400 mb-1">
+                            <span>Input Level</span>
+                            <span x-text="micPermission === 'granted' ? 'Mic Ready' : (micPermission === 'denied' ? 'Blocked' : 'Not tested')"></span>
+                        </div>
+                        <div class="h-2 bg-slate-800 rounded-full overflow-hidden">
+                            <div class="h-full bg-emerald-500 transition-all duration-75" :style="`width: ${micLevel}%`"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="pt-2 border-t border-slate-800 flex items-center justify-between">
+                    <span class="text-xs text-slate-400" x-text="mockMode ? 'Mock Mode active (browser transcript fallback enabled).' : 'Live Deepgram + LLM + TTS mode.'"></span>
+                    <button type="button" @click="startInterview()"
+                            class="px-5 py-2.5 rounded-md bg-white text-slate-950 text-sm font-semibold hover:bg-slate-200">
+                        Start Interview
+                    </button>
+                </div>
+            </div>
+        </template>
+
+        <!-- Live Transcript Panel -->
+        <div class="flex-1 bg-slate-900 border border-slate-800 rounded-lg p-4 flex flex-col min-h-80 max-h-[55vh]">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-2.5 mb-3">
+                <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Live Transcript</span>
+                <div class="flex items-center gap-2" x-show="state === 'LISTENING'">
+                    <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                    <span class="text-xs text-emerald-300">Listening</span>
+                </div>
+            </div>
+
+            <div x-ref="transcriptList" class="flex-1 overflow-y-auto space-y-3 pr-1">
+                <template x-if="messages.length === 0">
+                    <p class="text-sm text-slate-500 italic">Waiting for interview to begin...</p>
+                </template>
+
+                <template x-for="msg in messages" :key="msg.id">
+                    <div class="rounded-md p-3 border"
+                         :class="msg.sender === 'ai' ? 'bg-slate-950 border-slate-800' : 'bg-slate-800/70 border-slate-700 ml-8'">
+                        <div class="flex items-center justify-between text-xs text-slate-400 mb-1">
+                            <span class="font-semibold uppercase" x-text="msg.sender === 'ai' ? 'Interviewer' : 'You'"></span>
+                            <span x-show="msg.latency_ms !== null" x-text="`${msg.latency_ms}ms`"></span>
+                        </div>
+                        <p class="text-sm text-slate-100 leading-relaxed" x-text="msg.content"></p>
+                    </div>
+                </template>
+
+                <template x-if="interimTranscript || finalBuffer">
+                    <div class="rounded-md p-3 border border-emerald-800/60 bg-emerald-950/30 ml-8">
+                        <div class="text-xs font-semibold uppercase text-emerald-400 mb-1">Speaking...</div>
+                        <p class="text-sm text-emerald-100" x-text="`${finalBuffer} ${interimTranscript}`.trim()"></p>
+                    </div>
+                </template>
+            </div>
+        </div>
+
+        <!-- Controls & Fallback Input -->
+        <template x-if="state !== 'IDLE' && state !== 'EVALUATING' && state !== 'COMPLETED'">
+            <div class="bg-slate-900 border border-slate-800 rounded-lg p-4 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex items-center gap-3">
+                        <button type="button"
+                                x-show="state === 'SPEAKING'"
+                                @click="interruptAi()"
+                                class="px-3.5 py-2 rounded-md bg-amber-500 text-slate-950 text-xs font-semibold hover:bg-amber-400">
+                            Interrupt / Speak
+                        </button>
+
+                        <button type="button"
+                                x-show="state === 'LISTENING' && (finalBuffer || interimTranscript)"
+                                @click="flushTranscriptTurn()"
+                                class="px-3.5 py-2 rounded-md bg-emerald-500 text-slate-950 text-xs font-semibold hover:bg-emerald-400">
+                            Send Turn Now
+                        </button>
+                    </div>
+
+                    <button type="button"
+                            @click="endInterview()"
+                            class="px-3.5 py-2 rounded-md border border-red-800 bg-red-950/60 text-xs font-medium text-red-200 hover:bg-red-900/60">
+                        End Interview
+                    </button>
+                </div>
+
+                <!-- Text / Mock Mode Input -->
+                <form @submit.prevent="submitManualTranscript()" class="flex items-center gap-2">
+                    <input type="text"
+                           x-model="manualTranscript"
+                           :disabled="state === 'THINKING'"
+                           placeholder="Type a spoken response (or fallback when mic/STT is unavailable)..."
+                           class="flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-slate-500 focus:outline-none">
+                    <button type="submit"
+                            :disabled="state === 'THINKING' || !manualTranscript.trim()"
+                            class="px-4 py-2 rounded-md bg-slate-200 text-slate-950 text-sm font-medium hover:bg-white disabled:opacity-40">
+                        Send
+                    </button>
+                </form>
+            </div>
+        </template>
+
+        <!-- Post-Interview Evaluating Banner -->
+        <template x-if="state === 'EVALUATING' || state === 'COMPLETED'">
+            <div class="bg-slate-900 border border-slate-800 rounded-lg p-6 text-center space-y-2">
+                <h2 class="text-base font-semibold text-white">Interview Complete</h2>
+                <p class="text-sm text-slate-400">
+                    Your responses have been recorded and queued for rubric evaluation. You may now close this window.
+                </p>
+            </div>
+        </template>
+
+        <audio x-ref="aiAudio" class="hidden"></audio>
+    </div>
+</body>
+</html>
