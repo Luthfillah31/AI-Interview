@@ -29,6 +29,13 @@
              sttProvider: @js($sttProvider),
              ttsProvider: @js($ttsProvider),
              initialMessages: @js($initialMessages),
+             avatar: @js([
+                 'enabled' => (bool) config('interview.avatar.enabled', true),
+                 'modelUrl' => config('interview.avatar.model_url') ?: asset('avatars/brunette.glb'),
+                 'workletUrl' => asset('vendor/headaudio/headworklet.min.js'),
+                 'modelBinUrl' => asset('vendor/headaudio/model-en-mixed.bin'),
+                 'demoAudioUrl' => asset('audio/avatar-demo.wav'),
+             ]),
          })">
 
         <!-- Header -->
@@ -130,41 +137,80 @@
             </div>
         </template>
 
-        <!-- Live Transcript Panel -->
-        <div class="flex-1 bg-slate-900 border border-slate-800 rounded-lg p-4 flex flex-col min-h-80 max-h-[55vh]">
-            <div class="flex items-center justify-between border-b border-slate-800 pb-2.5 mb-3">
-                <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Live Transcript</span>
-                <div class="flex items-center gap-3" x-show="state === 'LISTENING'">
-                    <span x-show="silenceSecondsLeft > 0" class="text-xs text-amber-300" x-text="`Sending in ${silenceSecondsLeft}s...`"></span>
-                    <div class="flex items-center gap-1.5">
-                        <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
-                        <span class="text-xs text-emerald-300" x-text="vadMode === 'auto' ? 'Listening (Auto)' : 'Listening (Manual Send)'"></span>
+        <!-- Live Interview Stage: AI Avatar + Live Transcript -->
+        <div class="grid grid-cols-1 gap-5 flex-1 min-h-80"
+             :class="avatarEnabled ? 'lg:grid-cols-[260px_minmax(0,1fr)]' : ''">
+
+            <!-- 3D AI Interviewer Avatar -->
+            <aside x-show="avatarEnabled"
+                   class="bg-slate-900 border border-slate-800 rounded-lg overflow-hidden flex flex-col lg:self-start">
+                <div x-ref="avatarStage" class="avatar-stage relative w-full h-64 sm:h-80 lg:h-[330px] bg-slate-950">
+                    <div x-show="avatarStatus === 'loading'"
+                         class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-slate-950/90 px-4 text-center">
+                        <span class="h-6 w-6 rounded-full border-2 border-slate-700 border-t-slate-200 animate-spin"></span>
+                        <span class="text-xs text-slate-400"
+                              x-text="avatarProgress > 0 ? `Loading 3D avatar… ${avatarProgress}%` : 'Loading 3D avatar…'"></span>
+                    </div>
+                    <div x-show="avatarStatus === 'error'"
+                         class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1.5 bg-slate-950 px-4 text-center">
+                        <span class="text-xs font-medium text-slate-300">3D avatar preview unavailable</span>
+                        <span class="text-[11px] text-slate-500">The voice interview still works normally.</span>
                     </div>
                 </div>
-            </div>
-
-            <div x-ref="transcriptList" class="flex-1 overflow-y-auto space-y-3 pr-1">
-                <template x-if="messages.length === 0">
-                    <p class="text-sm text-slate-500 italic">Waiting for interview to begin...</p>
-                </template>
-
-                <template x-for="msg in messages" :key="msg.id">
-                    <div class="rounded-md p-3 border"
-                         :class="msg.sender === 'ai' ? 'bg-slate-950 border-slate-800' : 'bg-slate-800/70 border-slate-700 ml-8'">
-                        <div class="flex items-center justify-between text-xs text-slate-400 mb-1">
-                            <span class="font-semibold uppercase" x-text="msg.sender === 'ai' ? 'Interviewer' : 'You'"></span>
-                            <span x-show="msg.latency_ms !== null" x-text="`${msg.latency_ms}ms`"></span>
+                <div class="flex items-center justify-between gap-2 border-t border-slate-800 px-3 py-2.5">
+                    <div class="min-w-0">
+                        <div class="text-xs font-semibold text-slate-200">AI Interviewer</div>
+                        <div class="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400">
+                            <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="avatarStatusText().dot"></span>
+                            <span class="truncate" x-text="avatarStatusText().label"></span>
                         </div>
-                        <p class="text-sm text-slate-100 leading-relaxed" x-text="msg.content"></p>
                     </div>
-                </template>
+                    <button type="button"
+                            x-show="state === 'IDLE'"
+                            @click="previewAvatarVoice()"
+                            :disabled="avatarStatus !== 'ready' || avatarPreviewPlaying"
+                            class="shrink-0 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+                            x-text="avatarPreviewPlaying ? 'Playing…' : 'Test Voice'">
+                    </button>
+                </div>
+            </aside>
 
-                <template x-if="interimTranscript || finalBuffer">
-                    <div class="rounded-md p-3 border border-emerald-800/60 bg-emerald-950/30 ml-8">
-                        <div class="text-xs font-semibold uppercase text-emerald-400 mb-1">Speaking...</div>
-                        <p class="text-sm text-emerald-100" x-text="`${finalBuffer} ${interimTranscript}`.trim()"></p>
+            <!-- Live Transcript Panel -->
+            <div class="bg-slate-900 border border-slate-800 rounded-lg p-4 flex flex-col min-h-80 max-h-[55vh] min-w-0">
+                <div class="flex items-center justify-between border-b border-slate-800 pb-2.5 mb-3">
+                    <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Live Transcript</span>
+                    <div class="flex items-center gap-3" x-show="state === 'LISTENING'">
+                        <span x-show="silenceSecondsLeft > 0" class="text-xs text-amber-300" x-text="`Sending in ${silenceSecondsLeft}s...`"></span>
+                        <div class="flex items-center gap-1.5">
+                            <span class="h-2 w-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                            <span class="text-xs text-emerald-300" x-text="vadMode === 'auto' ? 'Listening (Auto)' : 'Listening (Manual Send)'"></span>
+                        </div>
                     </div>
-                </template>
+                </div>
+
+                <div x-ref="transcriptList" class="flex-1 overflow-y-auto space-y-3 pr-1">
+                    <template x-if="messages.length === 0">
+                        <p class="text-sm text-slate-500 italic">Waiting for interview to begin...</p>
+                    </template>
+
+                    <template x-for="msg in messages" :key="msg.id">
+                        <div class="rounded-md p-3 border"
+                             :class="msg.sender === 'ai' ? 'bg-slate-950 border-slate-800' : 'bg-slate-800/70 border-slate-700 ml-8'">
+                            <div class="flex items-center justify-between text-xs text-slate-400 mb-1">
+                                <span class="font-semibold uppercase" x-text="msg.sender === 'ai' ? 'Interviewer' : 'You'"></span>
+                                <span x-show="msg.latency_ms !== null" x-text="`${msg.latency_ms}ms`"></span>
+                            </div>
+                            <p class="text-sm text-slate-100 leading-relaxed" x-text="msg.content"></p>
+                        </div>
+                    </template>
+
+                    <template x-if="interimTranscript || finalBuffer">
+                        <div class="rounded-md p-3 border border-emerald-800/60 bg-emerald-950/30 ml-8">
+                            <div class="text-xs font-semibold uppercase text-emerald-400 mb-1">Speaking...</div>
+                            <p class="text-sm text-emerald-100" x-text="`${finalBuffer} ${interimTranscript}`.trim()"></p>
+                        </div>
+                    </template>
+                </div>
             </div>
         </div>
 

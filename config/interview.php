@@ -31,4 +31,10 @@ return [
         'cartesia_api_key' => env('CARTESIA_API_KEY', ''),
         'cartesia_voice_id' => env('CARTESIA_VOICE_ID', 'a0e99841-438c-4a64-b679-ae501e7d6091'),
     ],
+
+    'avatar' => [
+        'enabled' => filter_var(env('INTERVIEW_AVATAR_ENABLED', true), FILTER_VALIDATE_BOOLEAN),
+        // Optional override for the bundled GLB avatar (must be TalkingHead/ARKit compatible).
+        'model_url' => env('INTERVIEW_AVATAR_MODEL_URL'),
+    ],
 ];

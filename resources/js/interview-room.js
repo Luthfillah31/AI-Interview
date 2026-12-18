@@ -1,3 +1,5 @@
+import createInterviewAvatar from './avatar/interview-avatar';
+
 export default function interviewRoom(config) {
     return {
         uuid: config.uuid,
@@ -29,6 +31,19 @@ export default function interviewRoom(config) {
         deepgramSocket: null,
         speechRecognition: null,
         audioEl: null,
+
+        // AI Avatar (TalkingHead + HeadAudio audio-driven lip-sync)
+        avatarEnabled: config.avatar?.enabled !== false,
+        avatarModelUrl: config.avatar?.modelUrl || '/avatars/brunette.glb',
+        avatarWorkletUrl: config.avatar?.workletUrl || '/vendor/headaudio/headworklet.min.js',
+        avatarModelBinUrl: config.avatar?.modelBinUrl || '/vendor/headaudio/model-en-mixed.bin',
+        avatarDemoAudioUrl: config.avatar?.demoAudioUrl || '/audio/avatar-demo.wav',
+        avatar: null,
+        avatarStatus: config.avatar?.enabled === false ? 'disabled' : 'loading', // loading | ready | error | disabled
+        avatarProgress: 0,
+        avatarLipSync: false,
+        avatarPreviewPlaying: false,
+        avatarPreviewReset: null,
 
         // Adaptive VAD & Turn-taking
         vadMode: 'auto', // auto | ptt
@@ -75,7 +90,135 @@ export default function interviewRoom(config) {
             }
 
             this.subscribeToReverb();
+            this.initAvatar();
             this.scrollTranscript();
+        },
+
+        initAvatar() {
+            if (!this.avatarEnabled || !this.$refs.avatarStage || !this.audioEl) {
+                this.avatarStatus = 'disabled';
+                return;
+            }
+
+            this.avatarStatus = 'loading';
+            this.avatar = createInterviewAvatar({
+                container: this.$refs.avatarStage,
+                audioEl: this.audioEl,
+                modelUrl: this.avatarModelUrl,
+                workletUrl: this.avatarWorkletUrl,
+                modelBinUrl: this.avatarModelBinUrl,
+                onStatus: (status) => {
+                    if (status.status === 'loading') {
+                        this.avatarStatus = 'loading';
+                        this.avatarProgress = Number(status.progress || 0);
+                    } else if (status.status === 'ready') {
+                        this.avatarStatus = 'ready';
+                        this.avatarProgress = 100;
+                        this.avatarLipSync = Boolean(status.lipSync);
+                    } else if (status.status === 'error') {
+                        this.avatarStatus = 'error';
+                        this.avatarLipSync = false;
+                    }
+                },
+            });
+        },
+
+        resumeAvatarAudio() {
+            this.avatar?.resumeAudio();
+        },
+
+        previewAvatarVoice() {
+            if (this.state !== 'IDLE' || this.avatarPreviewPlaying || this.avatarStatus !== 'ready' || !this.audioEl) {
+                return;
+            }
+
+            this.errorMessage = '';
+            this.resumeAvatarAudio();
+            this.audioEl.pause();
+            this.audioEl.onended = null;
+            this.audioEl.onerror = null;
+            this.audioEl.src = this.avatarDemoAudioUrl;
+            this.avatarPreviewPlaying = true;
+
+            const reset = () => {
+                this.avatarPreviewPlaying = false;
+                if (this.audioEl) {
+                    this.audioEl.removeEventListener('ended', reset);
+                    this.audioEl.removeEventListener('pause', reset);
+                    this.audioEl.removeEventListener('error', reset);
+                }
+                if (this.avatarPreviewReset === reset) {
+                    this.avatarPreviewReset = null;
+                }
+            };
+            this.avatarPreviewReset = reset;
+            this.audioEl.addEventListener('ended', reset);
+            this.audioEl.addEventListener('pause', reset);
+            this.audioEl.addEventListener('error', reset);
+
+            this.audioEl.play().catch(() => {
+                reset();
+                this.errorMessage = 'Unable to play the avatar voice sample.';
+            });
+        },
+
+        stopAvatarPreview() {
+            if (!this.avatarPreviewPlaying) {
+                return;
+            }
+
+            if (this.avatarPreviewReset) {
+                const reset = this.avatarPreviewReset;
+                this.audioEl?.removeEventListener('ended', reset);
+                this.audioEl?.removeEventListener('pause', reset);
+                this.audioEl?.removeEventListener('error', reset);
+                this.avatarPreviewReset = null;
+            }
+            this.avatarPreviewPlaying = false;
+            if (this.audioEl) {
+                this.audioEl.pause();
+                this.audioEl.currentTime = 0;
+            }
+        },
+
+        avatarStatusText() {
+            if (this.avatarStatus === 'error') {
+                return { label: '3D avatar unavailable', dot: 'bg-red-400' };
+            }
+            if (this.avatarStatus === 'disabled') {
+                return { label: 'Audio only', dot: 'bg-slate-500' };
+            }
+            if (this.avatarStatus !== 'ready') {
+                return {
+                    label: this.avatarProgress > 0 ? `Loading ${this.avatarProgress}%` : 'Loading avatar…',
+                    dot: 'bg-amber-400 animate-pulse',
+                };
+            }
+            if (this.avatarPreviewPlaying) {
+                return { label: 'Playing voice sample', dot: 'bg-blue-400 animate-pulse' };
+            }
+            if (this.state === 'SPEAKING') {
+                return {
+                    label: this.avatarLipSync ? 'Speaking' : 'Speaking (audio only)',
+                    dot: this.avatarLipSync ? 'bg-blue-400 animate-pulse' : 'bg-blue-400',
+                };
+            }
+            if (this.state === 'LISTENING') {
+                return { label: 'Listening', dot: 'bg-emerald-400' };
+            }
+            if (this.state === 'THINKING') {
+                return { label: 'Thinking…', dot: 'bg-amber-400 animate-pulse' };
+            }
+            if (this.state === 'EVALUATING' || this.state === 'COMPLETED') {
+                return { label: 'Interview complete', dot: 'bg-purple-400' };
+            }
+            return { label: 'Ready', dot: 'bg-slate-400' };
+        },
+
+        destroy() {
+            this.stopAvatarPreview();
+            this.avatar?.dispose?.();
+            this.avatar = null;
         },
 
         storageKey() {
@@ -143,6 +286,7 @@ export default function interviewRoom(config) {
 
         async testMicrophone() {
             this.errorMessage = '';
+            this.resumeAvatarAudio();
             try {
                 await this.ensureMicStream();
                 this.micPermission = 'granted';
@@ -237,6 +381,8 @@ export default function interviewRoom(config) {
         async startOrResumeInterview() {
             this.errorMessage = '';
             this.micTesting = false;
+            this.stopAvatarPreview();
+            this.resumeAvatarAudio();
             this.state = 'THINKING';
 
             try {
@@ -656,6 +802,7 @@ export default function interviewRoom(config) {
                 return;
             }
             this.seenAiMessageIds.add(payload.message_id);
+            this.stopAvatarPreview();
 
             this.stage = payload.stage || this.stage;
             this.questionCount = Number(payload.question_count ?? this.questionCount);
@@ -731,7 +878,9 @@ export default function interviewRoom(config) {
         },
 
         playAiAudio(url, endsAfterPlayback) {
+            this.stopAvatarPreview();
             this.state = 'SPEAKING';
+            this.resumeAvatarAudio();
             this.audioEl.src = url;
 
             this.audioEl.onended = () => {
@@ -764,6 +913,7 @@ export default function interviewRoom(config) {
                 this.audioEl.pause();
                 this.audioEl.currentTime = 0;
             }
+            this.avatar?.resetMouth?.();
             if ('speechSynthesis' in window) {
                 window.speechSynthesis.cancel();
             }
