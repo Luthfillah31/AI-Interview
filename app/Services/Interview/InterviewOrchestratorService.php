@@ -584,6 +584,10 @@ PROMPT;
             $payload['response_format'] = ['type' => 'json_object'];
         }
 
+        if (! config('interview.llm.openrouter_reasoning', false)) {
+            $payload['reasoning'] = ['enabled' => false];
+        }
+
         $response = Http::withToken($apiKey)
             ->withHeaders(['Content-Type' => 'application/json'])
             ->timeout(20)

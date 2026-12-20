@@ -29,15 +29,66 @@ class TextToSpeechService
             return null;
         }
 
-        $audioBytes = match ($provider) {
-            'deepgram' => $this->synthesizeViaDeepgram($text),
-            default => $this->synthesizeViaCartesia($text),
+        [$audioBytes, $extension] = match ($provider) {
+            'openrouter' => $this->synthesizeViaOpenRouter($text),
+            'deepgram' => [$this->synthesizeViaDeepgram($text), 'mp3'],
+            default => [$this->synthesizeViaCartesia($text), 'mp3'],
         };
 
-        $path = "tts/{$interviewUuid}/{$messageId}.mp3";
+        $path = "tts/{$interviewUuid}/{$messageId}.{$extension}";
         Storage::disk('public')->put($path, $audioBytes);
 
         return Storage::disk('public')->url($path);
+    }
+
+    /**
+     * @return array{0: string, 1: string} Audio bytes and file extension.
+     */
+    private function synthesizeViaOpenRouter(string $text): array
+    {
+        $apiKey = (string) config('interview.llm.openrouter_api_key');
+        $model = (string) config('interview.tts.openrouter_model');
+        $voice = (string) config('interview.tts.openrouter_voice');
+        $format = strtolower((string) config('interview.tts.openrouter_format', 'mp3'));
+        $instructions = trim((string) config('interview.tts.openrouter_instructions', ''));
+
+        if ($apiKey === '') {
+            throw new RuntimeException('OPENROUTER_API_KEY is required when TTS_PROVIDER=openrouter.');
+        }
+
+        if (! in_array($format, ['mp3', 'wav'], true)) {
+            throw new RuntimeException('OPENROUTER_TTS_FORMAT must be either mp3 or wav.');
+        }
+
+        $payload = [
+            'model' => $model,
+            'input' => $text,
+            'voice' => $voice,
+            'response_format' => $format,
+        ];
+
+        if ($instructions !== '') {
+            $payload['instructions'] = $instructions;
+        }
+
+        $response = Http::withToken($apiKey)
+            ->withHeaders([
+                'Content-Type' => 'application/json',
+                'X-Title' => (string) config('app.name', 'AI Interview'),
+            ])
+            ->timeout(20)
+            ->post('https://openrouter.ai/api/v1/audio/speech', $payload);
+
+        if ($response->failed()) {
+            Log::error('OpenRouter TTS request failed', [
+                'status' => $response->status(),
+                'body' => $response->body(),
+            ]);
+
+            throw new RuntimeException('OpenRouter TTS synthesis failed.');
+        }
+
+        return [$response->body(), $format];
     }
 
     private function synthesizeViaCartesia(string $text): string

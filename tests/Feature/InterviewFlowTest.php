@@ -11,11 +11,14 @@ use App\Models\Interview;
 use App\Models\InterviewMessage;
 use App\Models\JobRole;
 use App\Services\Interview\InterviewEvaluatorService;
+use App\Services\Interview\TextToSpeechService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use RuntimeException;
 use Tests\TestCase;
 
 class InterviewFlowTest extends TestCase
@@ -180,6 +183,8 @@ class InterviewFlowTest extends TestCase
         config()->set('interview.tts.provider', 'browser');
         config()->set('interview.llm.provider', 'openrouter');
         config()->set('interview.llm.openrouter_api_key', 'sk-or-test-key');
+        config()->set('interview.llm.openrouter_fast_model', 'qwen/qwen4-35b-a3b');
+        config()->set('interview.llm.openrouter_reasoning', false);
 
         Event::fake([AiTurnReady::class, InterviewCompleted::class]);
 
@@ -221,6 +226,14 @@ class InterviewFlowTest extends TestCase
                 'audio_url' => null,
                 'should_end_interview' => false,
             ]);
+
+        Http::assertSent(function (Request $request): bool {
+            $data = $request->data();
+
+            return $request->url() === 'https://openrouter.ai/api/v1/chat/completions'
+                && ($data['model'] ?? null) === 'qwen/qwen4-35b-a3b'
+                && ($data['reasoning']['enabled'] ?? null) === false;
+        });
     }
 
     public function test_duplicate_client_turn_id_is_idempotent(): void
@@ -306,6 +319,8 @@ class InterviewFlowTest extends TestCase
         config()->set('interview.mock_mode', false);
         config()->set('interview.llm.provider', 'openrouter');
         config()->set('interview.llm.openrouter_api_key', 'sk-or-test-key');
+        config()->set('interview.llm.openrouter_eval_model', 'qwen/qwen4-35b-a3b');
+        config()->set('interview.llm.openrouter_reasoning', false);
 
         $interview = $this->createSampleInterview(2);
         $interview->messages()->create([
@@ -357,6 +372,104 @@ class InterviewFlowTest extends TestCase
         $this->assertFalse($evaluation->competency_scores_json[1]['quote_verified']);
         $this->assertSame('No evidence provided', $evaluation->competency_scores_json[1]['verbatim_quote']);
         $this->assertSame(1, $evaluation->competency_scores_json[1]['score']);
+
+        Http::assertSent(function (Request $request): bool {
+            $data = $request->data();
+
+            return $request->url() === 'https://openrouter.ai/api/v1/chat/completions'
+                && ($data['model'] ?? null) === 'qwen/qwen4-35b-a3b'
+                && ($data['reasoning']['enabled'] ?? null) === false;
+        });
+    }
+
+    public function test_openrouter_tts_provider_synthesizes_mp3_audio(): void
+    {
+        config()->set('interview.mock_mode', false);
+        config()->set('interview.llm.openrouter_api_key', 'sk-or-test-key');
+        config()->set('interview.tts.provider', 'openrouter');
+        config()->set('interview.tts.openrouter_model', 'qwen/qwen-audio-3.1-tts-flash');
+        config()->set('interview.tts.openrouter_voice', 'Emily_v3.1');
+        config()->set('interview.tts.openrouter_format', 'mp3');
+        config()->set('interview.tts.openrouter_instructions', 'Speak warmly.');
+
+        Storage::fake('public');
+        Event::fake([AiTurnReady::class]);
+
+        Http::fake([
+            'https://openrouter.ai/api/v1/audio/speech' => Http::response('fake-mp3-bytes', 200, ['Content-Type' => 'audio/mpeg']),
+        ]);
+
+        $interview = $this->createSampleInterview(3);
+        $response = $this->postJson(route('api.interview.start', $interview))->assertOk();
+
+        $messageId = $response->json('message_id');
+        $this->assertNotNull($response->json('audio_url'));
+
+        $path = "tts/{$interview->uuid}/{$messageId}.mp3";
+        Storage::disk('public')->assertExists($path);
+        $this->assertSame('fake-mp3-bytes', Storage::disk('public')->get($path));
+
+        Http::assertSent(function (Request $request): bool {
+            $data = $request->data();
+
+            return $request->url() === 'https://openrouter.ai/api/v1/audio/speech'
+                && $request->hasHeader('Authorization', 'Bearer sk-or-test-key')
+                && ($data['model'] ?? null) === 'qwen/qwen-audio-3.1-tts-flash'
+                && ($data['voice'] ?? null) === 'Emily_v3.1'
+                && ($data['response_format'] ?? null) === 'mp3'
+                && ($data['instructions'] ?? null) === 'Speak warmly.'
+                && str_contains((string) ($data['input'] ?? ''), 'Alex');
+        });
+    }
+
+    public function test_openrouter_tts_provider_uses_wav_extension_for_gemini_models(): void
+    {
+        config()->set('interview.mock_mode', false);
+        config()->set('interview.llm.openrouter_api_key', 'sk-or-test-key');
+        config()->set('interview.tts.provider', 'openrouter');
+        config()->set('interview.tts.openrouter_model', 'google/gemini-3.8-flash-lite-tts');
+        config()->set('interview.tts.openrouter_voice', 'Kore');
+        config()->set('interview.tts.openrouter_format', 'wav');
+        config()->set('interview.tts.openrouter_instructions', '');
+
+        Storage::fake('public');
+
+        Http::fake([
+            'https://openrouter.ai/api/v1/audio/speech' => Http::response('RIFFfake-wav', 200, ['Content-Type' => 'audio/wav']),
+        ]);
+
+        $url = app(TextToSpeechService::class)->synthesize('Hello Alex.', '11111111-2222-4333-8444-555555555555', 42);
+
+        $this->assertNotNull($url);
+        Storage::disk('public')->assertExists('tts/11111111-2222-4333-8444-555555555555/42.wav');
+        $this->assertSame('RIFFfake-wav', Storage::disk('public')->get('tts/11111111-2222-4333-8444-555555555555/42.wav'));
+
+        Http::assertSent(function (Request $request): bool {
+            $data = $request->data();
+
+            return ($data['response_format'] ?? null) === 'wav'
+                && ($data['voice'] ?? null) === 'Kore'
+                && ! array_key_exists('instructions', $data);
+        });
+    }
+
+    public function test_openrouter_tts_provider_throws_on_api_failure(): void
+    {
+        config()->set('interview.mock_mode', false);
+        config()->set('interview.llm.openrouter_api_key', 'sk-or-test-key');
+        config()->set('interview.tts.provider', 'openrouter');
+        config()->set('interview.tts.openrouter_model', 'qwen/qwen-audio-3.1-tts-flash');
+        config()->set('interview.tts.openrouter_voice', 'Emily_v3.1');
+        config()->set('interview.tts.openrouter_format', 'mp3');
+
+        Http::fake([
+            'https://openrouter.ai/api/v1/audio/speech' => Http::response(['error' => ['message' => 'Model unavailable']], 503),
+        ]);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('OpenRouter TTS synthesis failed.');
+
+        app(TextToSpeechService::class)->synthesize('Hello.', '11111111-2222-4333-8444-555555555555', 1);
     }
 
     private function createSampleRole(int $maxQuestions): JobRole
