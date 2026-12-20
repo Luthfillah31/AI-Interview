@@ -30,7 +30,10 @@ export default function interviewRoom(config) {
         mediaRecorder: null,
         deepgramSocket: null,
         speechRecognition: null,
+        speechRecognitionPaused: false,
         audioEl: null,
+        lastAiSpokenText: '',
+        aiEchoGuardUntil: 0,
 
         // AI Avatar (TalkingHead + HeadAudio audio-driven lip-sync)
         avatarEnabled: config.avatar?.enabled !== false,
@@ -483,6 +486,9 @@ export default function interviewRoom(config) {
                 for (let i = event.resultIndex; i < event.results.length; i++) {
                     const res = event.results[i];
                     const transcript = res[0]?.transcript || '';
+                    if (this.isLikelyAiEcho(transcript)) {
+                        continue;
+                    }
                     if (res.isFinal) {
                         this.finalBuffer = `${this.finalBuffer} ${transcript}`.trim();
                     } else {
@@ -502,7 +508,12 @@ export default function interviewRoom(config) {
             };
 
             recognition.onend = () => {
-                if (this.status === 'in_progress' && this.speechRecognition) {
+                if (
+                    this.speechRecognition &&
+                    this.status === 'in_progress' &&
+                    this.state === 'LISTENING' &&
+                    !this.speechRecognitionPaused
+                ) {
                     try {
                         recognition.start();
                     } catch {
@@ -511,12 +522,105 @@ export default function interviewRoom(config) {
                 }
             };
 
+            this.speechRecognitionPaused = false;
             this.speechRecognition = recognition;
             try {
                 recognition.start();
             } catch {
                 // Ignore if already started
             }
+        },
+
+        /**
+         * Pause browser STT while the AI interviewer speaks so the mic cannot
+         * transcribe the interviewer's own voice and send it back as a turn.
+         */
+        pauseBrowserSpeechRecognition() {
+            if (!this.speechRecognition) {
+                return;
+            }
+
+            this.speechRecognitionPaused = true;
+            this.finalBuffer = '';
+            this.interimTranscript = '';
+            this.clearSilenceTimers();
+
+            const recognition = this.speechRecognition;
+            try {
+                recognition.abort();
+            } catch {
+                // Ignore abort errors when recognition already stopped
+            }
+        },
+
+        resumeBrowserSpeechRecognition(delayMs = 250) {
+            if (!this.speechRecognition) {
+                return;
+            }
+
+            this.speechRecognitionPaused = false;
+            this.finalBuffer = '';
+            this.interimTranscript = '';
+            this.clearSilenceTimers();
+
+            setTimeout(() => {
+                if (
+                    this.speechRecognition &&
+                    !this.speechRecognitionPaused &&
+                    this.status === 'in_progress' &&
+                    this.state === 'LISTENING'
+                ) {
+                    try {
+                        this.speechRecognition.start();
+                    } catch {
+                        // Ignore duplicate start calls while already active
+                    }
+                }
+            }, delayMs);
+        },
+
+        normalizeSpokenText(text) {
+            return (text || '')
+                .toLowerCase()
+                .replace(/[^a-z0-9\s]/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+        },
+
+        /**
+         * Detect transcripts that are just the start of the AI's last spoken
+         * sentence, which happens when the interviewer's speaker audio leaks
+         * back into the microphone and gets recognized as candidate speech.
+         */
+        isLikelyAiEcho(transcript) {
+            if (Date.now() >= this.aiEchoGuardUntil) {
+                return false;
+            }
+
+            const spoken = this.normalizeSpokenText(transcript);
+            const aiText = this.normalizeSpokenText(this.lastAiSpokenText);
+
+            if (!spoken || spoken.length < 3 || !aiText) {
+                return false;
+            }
+
+            return aiText.startsWith(spoken);
+        },
+
+        armAiEchoGuard() {
+            this.aiEchoGuardUntil = Date.now() + 3500;
+        },
+
+        finishAiPlayback(endsAfterPlayback) {
+            if (endsAfterPlayback || this.status === 'evaluating') {
+                this.state = 'EVALUATING';
+                this.teardownAudioCapture();
+                return;
+            }
+
+            this.state = 'LISTENING';
+            this.armAiEchoGuard();
+            this.resumeBrowserSpeechRecognition(300);
         },
 
         connectDeepgram(token) {
@@ -807,6 +911,7 @@ export default function interviewRoom(config) {
             this.stage = payload.stage || this.stage;
             this.questionCount = Number(payload.question_count ?? this.questionCount);
             this.maxQuestions = Number(payload.max_questions ?? this.maxQuestions);
+            this.lastAiSpokenText = payload.spoken_reply || this.lastAiSpokenText;
 
             this.messages.push({
                 id: payload.message_id,
@@ -835,6 +940,7 @@ export default function interviewRoom(config) {
 
         speakWithBrowserTts(text, endsAfterPlayback) {
             window.speechSynthesis.cancel();
+            this.pauseBrowserSpeechRecognition();
             this.state = 'SPEAKING';
 
             const sentences = (text.match(/[^.!?]+[.!?]*/g) || [text])
@@ -842,7 +948,7 @@ export default function interviewRoom(config) {
                 .filter((s) => s.length > 0);
 
             if (sentences.length === 0) {
-                this.state = endsAfterPlayback ? 'EVALUATING' : 'LISTENING';
+                this.finishAiPlayback(endsAfterPlayback);
                 return;
             }
 
@@ -858,18 +964,13 @@ export default function interviewRoom(config) {
                         if (epochAtStart !== this.activeTurnEpoch) {
                             return;
                         }
-                        if (endsAfterPlayback || this.status === 'evaluating') {
-                            this.state = 'EVALUATING';
-                            this.teardownAudioCapture();
-                        } else {
-                            this.state = 'LISTENING';
-                        }
+                        this.finishAiPlayback(endsAfterPlayback);
                     };
                 }
 
                 utterance.onerror = () => {
                     if (epochAtStart === this.activeTurnEpoch) {
-                        this.state = endsAfterPlayback ? 'EVALUATING' : 'LISTENING';
+                        this.finishAiPlayback(endsAfterPlayback);
                     }
                 };
 
@@ -879,25 +980,21 @@ export default function interviewRoom(config) {
 
         playAiAudio(url, endsAfterPlayback) {
             this.stopAvatarPreview();
+            this.pauseBrowserSpeechRecognition();
             this.state = 'SPEAKING';
             this.resumeAvatarAudio();
             this.audioEl.src = url;
 
             this.audioEl.onended = () => {
-                if (endsAfterPlayback || this.status === 'evaluating') {
-                    this.state = 'EVALUATING';
-                    this.teardownAudioCapture();
-                } else {
-                    this.state = 'LISTENING';
-                }
+                this.finishAiPlayback(endsAfterPlayback);
             };
 
             this.audioEl.onerror = () => {
-                this.state = endsAfterPlayback ? 'EVALUATING' : 'LISTENING';
+                this.finishAiPlayback(endsAfterPlayback);
             };
 
             this.audioEl.play().catch(() => {
-                this.state = endsAfterPlayback ? 'EVALUATING' : 'LISTENING';
+                this.finishAiPlayback(endsAfterPlayback);
             });
         },
 
@@ -918,7 +1015,11 @@ export default function interviewRoom(config) {
                 window.speechSynthesis.cancel();
             }
             if (this.status === 'in_progress') {
+                this.finalBuffer = '';
+                this.interimTranscript = '';
+                this.clearSilenceTimers();
                 this.state = 'LISTENING';
+                this.resumeBrowserSpeechRecognition(100);
             }
         },
 
@@ -952,6 +1053,7 @@ export default function interviewRoom(config) {
             if (this.speechRecognition) {
                 const rec = this.speechRecognition;
                 this.speechRecognition = null;
+                this.speechRecognitionPaused = false;
                 try {
                     rec.stop();
                 } catch {
